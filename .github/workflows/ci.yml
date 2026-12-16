@@ -95,6 +95,10 @@ jobs:
           fi
 
           echo "Detected version: $VERSION"
+          if [[ ! "$VERSION" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
+            echo "::error::Unexpected version value, refusing to use it"
+            exit 1
+          fi
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
           # Parse semantic version components
@@ -108,11 +112,15 @@ jobs:
 
       - name: Generate image tags
         id: tags
+        env:
+          FRAMEWORK_VERSION: ${{ steps.version.outputs.version }}
+          FRAMEWORK_MAJOR: ${{ steps.version.outputs.major }}
+          FRAMEWORK_MINOR: ${{ steps.version.outputs.minor }}
         run: |
           IMAGE="ghcr.io/quantcdn-templates/app-drupal-cms"
-          VERSION="${{ steps.version.outputs.version }}"
-          MAJOR="${{ steps.version.outputs.major }}"
-          MINOR="${{ steps.version.outputs.minor }}"
+          VERSION="${FRAMEWORK_VERSION}"
+          MAJOR="${FRAMEWORK_MAJOR}"
+          MINOR="${FRAMEWORK_MINOR}"
 
           TAGS=""
 
@@ -181,6 +189,8 @@ jobs:
             type=registry,ref=ghcr.io/quantcdn-templates/app-drupal-cms:cache${{ matrix.php != '8.4' && format('-php{0}', matrix.php) || '' }},mode=max
 
       - name: Test container startup
+        env:
+          FIRST_IMAGE: ${{ steps.ptags.outputs.first }}
         run: |
           echo "Testing container startup..."
           timeout 60 docker run --rm -d --name test-drupal \
@@ -188,7 +198,7 @@ jobs:
             -e DB_DATABASE=test \
             -e DB_USERNAME=user \
             -e DB_PASSWORD=pass \
-            "${{ steps.ptags.outputs.first }}" || true
+            "${FIRST_IMAGE}" || true
           
           # Check if container is running
           if docker ps | grep test-drupal; then
