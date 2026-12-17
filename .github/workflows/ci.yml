@@ -16,7 +16,7 @@ on:
       - 'v*'
   schedule:
     # Run daily at midnight UTC to pick up new framework releases
-    - cron: '0 0 * * *'
+    - cron: '27 4 * * *'
   workflow_dispatch:
     inputs:
       force_rebuild:
@@ -32,11 +32,18 @@ jobs:
   build-and-push:
     # Only run for quantcdn-templates organization
     if: github.repository_owner == 'quantcdn-templates'
-    runs-on: ${{ vars.RUNNER_TYPE || 'ubuntu-latest' }}
+    runs-on: ${{ contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && vars.QUANT_RUNS_ON_ARM64 && fromJSON(vars.QUANT_RUNS_ON_ARM64) || vars.RUNNER_TYPE || 'ubuntu-latest' }}
     
+    strategy:
+      # A failure on one PHP line must not cancel the other.
+      fail-fast: false
+      matrix:
+        # 8.4 publishes the existing tags; other lines add a -php<version> suffix to each tag.
+        php: ['8.4', '8.5']
+
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -51,9 +58,9 @@ jobs:
           # dev build picks up in-flight changes to the base image.
           # On main / tags / schedule, use the stable base tag.
           if [[ "${{ github.ref }}" == "refs/heads/develop" ]]; then
-            echo "php_version=8.4-dev" >> $GITHUB_OUTPUT
+            echo "php_version=${{ matrix.php }}-dev" >> $GITHUB_OUTPUT
           else
-            echo "php_version=8.4" >> $GITHUB_OUTPUT
+            echo "php_version=${{ matrix.php }}" >> $GITHUB_OUTPUT
           fi
           echo "Selected base PHP version tag: $(cat $GITHUB_OUTPUT | grep php_version | cut -d= -f2)"
 
@@ -88,6 +95,10 @@ jobs:
           fi
 
           echo "Detected version: $VERSION"
+          if [[ ! "$VERSION" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
+            echo "::error::Unexpected version value, refusing to use it"
+            exit 1
+          fi
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
           # Parse semantic version components
@@ -101,11 +112,15 @@ jobs:
 
       - name: Generate image tags
         id: tags
+        env:
+          FRAMEWORK_VERSION: ${{ steps.version.outputs.version }}
+          FRAMEWORK_MAJOR: ${{ steps.version.outputs.major }}
+          FRAMEWORK_MINOR: ${{ steps.version.outputs.minor }}
         run: |
           IMAGE="ghcr.io/quantcdn-templates/app-drupal-cms"
-          VERSION="${{ steps.version.outputs.version }}"
-          MAJOR="${{ steps.version.outputs.major }}"
-          MINOR="${{ steps.version.outputs.minor }}"
+          VERSION="${FRAMEWORK_VERSION}"
+          MAJOR="${FRAMEWORK_MAJOR}"
+          MINOR="${FRAMEWORK_MINOR}"
 
           TAGS=""
 
@@ -130,6 +145,25 @@ jobs:
           echo "Generated tags: $TAGS"
           echo "tags=$TAGS" >> $GITHUB_OUTPUT
 
+      - name: Add the PHP line suffix to the tags
+        id: ptags
+        run: |
+          # The default PHP line keeps the existing tags; other lines get -php<version> on each tag.
+          TAGS=$(printf '%s' "$RAW_TAGS" | tr ',' '\n' | sed '/^[[:space:]]*$/d')
+          if [ "${{ matrix.php }}" != "8.4" ]; then
+            TAGS=$(printf '%s\n' "$TAGS" | sed 's/$/-php${{ matrix.php }}/')
+          fi
+          FIRST=$(printf '%s\n' "$TAGS" | head -1)
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "$TAGS"
+            echo "EOF"
+            echo "first=$FIRST"
+          } >> "$GITHUB_OUTPUT"
+          printf 'Tags for PHP ${{ matrix.php }}:\n%s\n' "$TAGS"
+        env:
+          RAW_TAGS: ${{ steps.tags.outputs.tags }}
+
       - name: Login to GitHub Container Registry
         uses: docker/login-action@v4
         with:
@@ -144,17 +178,19 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           pull: true
-          tags: ${{ steps.tags.outputs.tags }}
+          tags: ${{ steps.ptags.outputs.tags }}
           build-args: |
             PHP_VERSION=${{ steps.base.outputs.php_version }}
           cache-from: |
-            type=gha
-            type=registry,ref=ghcr.io/quantcdn-templates/app-drupal-cms:cache
+            type=gha,scope=php${{ matrix.php }}
+            type=registry,ref=ghcr.io/quantcdn-templates/app-drupal-cms:cache${{ matrix.php != '8.4' && format('-php{0}', matrix.php) || '' }}
           cache-to: |
-            type=gha,mode=max
-            type=registry,ref=ghcr.io/quantcdn-templates/app-drupal-cms:cache,mode=max
+            type=gha,scope=php${{ matrix.php }},mode=max
+            type=registry,ref=ghcr.io/quantcdn-templates/app-drupal-cms:cache${{ matrix.php != '8.4' && format('-php{0}', matrix.php) || '' }},mode=max
 
       - name: Test container startup
+        env:
+          FIRST_IMAGE: ${{ steps.ptags.outputs.first }}
         run: |
           echo "Testing container startup..."
           timeout 60 docker run --rm -d --name test-drupal \
@@ -162,7 +198,7 @@ jobs:
             -e DB_DATABASE=test \
             -e DB_USERNAME=user \
             -e DB_PASSWORD=pass \
-            ghcr.io/quantcdn-templates/app-drupal-cms:latest || true
+            "${FIRST_IMAGE}" || true
           
           # Check if container is running
           if docker ps | grep test-drupal; then
